@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import math
+import signal
 import traceback
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -79,6 +80,46 @@ EXTRA_LIVE_DURATIONS = tuple(
 # 主订阅每批品种数；附加周期在监控起来后按序列慢慢挂
 SUBSCRIBE_BATCH = 40
 EXTRA_SERIAL_BATCH = 12
+# 订阅/行情循环的停滞阈值：某一步超过这么久没推进就强制重建会话
+# （2026-11-30 事故：连上 WS 却卡在订阅、10+ 分钟 0 入库、不抛错不退出）
+STALL_SECONDS = 180.0
+
+
+class SessionStall(BaseException):
+    """行情/订阅停滞信号。故意继承 BaseException：循环里大量 `except Exception`
+    会吞掉普通异常，只有 BaseException 子类能一路穿过这些兜底，直达外层重建。"""
+
+
+class _StallGuard:
+    """SIGALRM 看门狗：每 keep() 重置倒计时，超过 seconds 没 keep 就抛 SessionStall。
+
+    TqSdk 卡死时不会自己返回（`wait_update` 的 deadline 只能约束那一个调用，救不了
+    `get_kline_serial` 等其它阻塞）。这里用 SIGALRM 把「卡死」转成可被外层
+    `run_ingest_pipeline` 捕获的异常，触发 15s 后重建 TqApi 重连，而不是干等一整天。
+    只在主线程用（signal 只能主线程装）；ingest 是单线程入口，满足。
+    """
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = float(seconds)
+        self._old = None
+
+    def _raise(self, signum, frame):  # noqa: ANN001, ARG002
+        raise SessionStall(
+            f"[pipeline] 行情/订阅停滞超过 {self.seconds:.0f}s，强制重建会话"
+        )
+
+    def arm(self) -> None:
+        self._old = signal.signal(signal.SIGALRM, self._raise)
+        signal.setitimer(signal.ITIMER_REAL, self.seconds)
+
+    def keep(self) -> None:
+        signal.setitimer(signal.ITIMER_REAL, self.seconds)
+
+    def disarm(self) -> None:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        if self._old is not None:
+            signal.signal(signal.SIGALRM, self._old)
+            self._old = None
 
 # 1m 走到这些北京时刻时，刷新会话 30m/1h/2h/3h/4h
 _SESSION_REFRESH_MINUTES = get_all_session_trigger_minutes()
@@ -300,6 +341,7 @@ class RealtimePipeline:
         else:
             self.broker = None
             print("[pipeline] ingest 模式：只写库，告警由 monitor 服务负责", flush=True)
+        guard: _StallGuard | None = None
         try:
             # 刷新持仓主力月约；缺历史的品种在 dominant 内按 lookback 冷启动
             symbols = list_commodity_mains(
@@ -325,8 +367,18 @@ class RealtimePipeline:
             initial_catchup_done = False
             monitor_started = False
 
+            # 订阅/行情看门狗：从这里到会话结束，任何一步停滞超过 STALL_SECONDS
+            # 没有 keep() 就抛 SessionStall，由外层 15s 后重建 TqApi 重连。
+            guard = _StallGuard(STALL_SECONDS)
+            guard.arm()
+            print(
+                f"[pipeline] 订阅/行情看门狗已启用，停滞阈值={STALL_SECONDS:.0f}s",
+                flush=True,
+            )
+
             # —— 阶段1：只挂主周期订阅（1m/5m/1d），不入库 ——
             while pending and in_trading_window(datetime.now(TZ)):
+                guard.keep()
                 batch = pending[:SUBSCRIBE_BATCH]
                 del pending[:SUBSCRIBE_BATCH]
                 for symbol in batch:
@@ -370,6 +422,7 @@ class RealtimePipeline:
             )
 
             while in_trading_window(datetime.now(TZ)):
+                guard.keep()
                 api.wait_update(deadline=time_monotonic_deadline(api, 0.25))
 
                 # 监控起来后，每圈挂一小批附加周期（3m/10m/15m/1w）
@@ -502,6 +555,8 @@ class RealtimePipeline:
                         self._bootstrap_one_symbol(conn, symbol)
                         bootstrapped.add(symbol)
         finally:
+            if guard is not None:
+                guard.disarm()
             conn.close()
             api.close()
 

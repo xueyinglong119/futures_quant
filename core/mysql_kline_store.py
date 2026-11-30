@@ -64,6 +64,11 @@ def connect(cfg: MysqlConfig | None = None) -> Connection:
         charset="utf8mb4",
         autocommit=False,
         connect_timeout=30,
+        # 2026-11-30 盘中事故：RDS 抖动后半死连接在读上无限阻塞（socket 默认无超时，
+        # 曾抛 TimeoutError(110) 前先卡十几分钟）。读/写各给 60s 上限，让坏连接快速失败
+        # 抛异常，交给调用方的重连逻辑，而不是把整条链路拖死。
+        read_timeout=60,
+        write_timeout=60,
     )
 
 

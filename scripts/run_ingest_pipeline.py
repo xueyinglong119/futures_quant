@@ -20,7 +20,12 @@ sys.path.insert(0, str(ROOT))
 
 from core.cont_sync import run_cont_mains_sync, should_run_cont_sync  # noqa: E402
 from core.kline_audit import run_post_close_audit  # noqa: E402
-from core.realtime_pipeline import TZ, RealtimePipeline, in_trading_window  # noqa: E402
+from core.realtime_pipeline import (  # noqa: E402
+    TZ,
+    RealtimePipeline,
+    SessionStall,
+    in_trading_window,
+)
 
 _last_cont_sync_day: date | None = None
 
@@ -62,6 +67,11 @@ def main() -> None:
         print(f"[ingest] 进入交易时段 {now:%Y-%m-%d %H:%M:%S}", flush=True)
         try:
             RealtimePipeline(enable_monitor=False).run_session()
+        except SessionStall:
+            # 看门狗判定行情/订阅卡死：打印后重建会话（新 TqApi 重连）
+            traceback.print_exc()
+            print("[ingest] 行情停滞，15 秒后重建会话", flush=True)
+            time.sleep(15)
         except Exception:
             traceback.print_exc()
             print("[ingest] 异常，15 秒后重连", flush=True)
