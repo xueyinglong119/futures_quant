@@ -12,6 +12,7 @@ reports/backtest/
 data/*.csv
 data/*.db
 data/alerts.json
+data/daily_brief.json
 data/kline_dl_tmp/
 data/_trial_*
 dist/

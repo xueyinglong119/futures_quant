@@ -692,3 +692,52 @@ def api_register_device(body: RegisterDeviceBody) -> dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"device": device.__dict__}
+
+
+class DailyBriefBody(BaseModel):
+    text: str = ""
+    date: str | None = None
+
+
+@app.get("/api/daily-brief")
+def api_get_daily_brief(date_str: str | None = Query(None, alias="date")) -> dict[str, Any]:
+    """当日盘面汇总：原文 + 解析条目；过 14:45 会顺带刷新命中。"""
+    from datetime import date as date_cls
+
+    from core.daily_brief import compute_matches
+
+    day = date_cls.fromisoformat(date_str) if date_str else None
+    return compute_matches(day, tag=True)
+
+
+@app.put("/api/daily-brief")
+def api_put_daily_brief(body: DailyBriefBody) -> dict[str, Any]:
+    """保存每日汇总文本并立即解析。"""
+    from datetime import date as date_cls
+
+    from core.daily_brief import compute_matches, save_brief
+
+    day = date_cls.fromisoformat(body.date) if body.date else None
+    row = save_brief(body.text or "", day=day)
+    matched = compute_matches(day, tag=True)
+    return {
+        **row,
+        "window_open": matched.get("window_open"),
+        "match_after": matched.get("match_after"),
+        "matches": matched.get("matches") or row.get("matches") or [],
+        "message": matched.get("message") or "",
+    }
+
+
+@app.get("/api/daily-brief/matches")
+def api_daily_brief_matches(
+    date_str: str | None = Query(None, alias="date"),
+    force: bool = Query(False),
+) -> dict[str, Any]:
+    """尾盘对照结果列表：汇总判断与系统告警一致的条目。"""
+    from datetime import date as date_cls
+
+    from core.daily_brief import compute_matches
+
+    day = date_cls.fromisoformat(date_str) if date_str else None
+    return compute_matches(day, force=force, tag=True)

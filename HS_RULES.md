@@ -202,6 +202,8 @@ ingest 采集、monitor 检测、`kline_audit`、`repair_today_klines`、`monito
 
 **快期模拟下单（2026-11-25）**：`TQ_TRADE_ENABLE=1`（默认）时，`futures-monitor` 用 `TqApi(account=TqKq(), …)`；严格档在 MySQL `paper_trade` 开/平成功后，按合约净仓同步 `TargetPosTask`（多 +lots / 空 −lots，多周期合并）。常规档、三重、抢跑、超严格、App 手动开仓**只动 MySQL，不发天勤单**。`TQ_TRADE_ENABLE=0` 则退回「只记账不下单」。仍无期货公司实盘通道。
 
+**每日汇总对照（2026-12-03）**：App「汇总」页手写当日看法（按行：`菜粕看跌，头肩顶` / `PVC，PTA看跌，头肩顶形成中` / `燃油看涨，2小时头肩底，重点`），服务端解析品种、涨跌、形态、周期、重点/形成中；**14:45 后**与当日已收线告警对照（品种+方向+形态，写了周期则还要比周期），命中写入「对照」列表、给告警打 `extra.daily_brief`，monitor 约每分钟推一次「每日对照」通知。接口：`GET/PUT /api/daily-brief`、`GET /api/daily-brief/matches`。
+
 App 每条告警展开后有一块「手动开仓（模拟盘）」：价位自己填、**手数自己填**（1~8，初值 1），**买入 = long / 卖出 = short**。它是 **MySQL 模拟账**单，不经 TqKq。
 
 - 止盈止损**沿用老规则**：距离仍取这条告警的形态高度 `detail.swing` 的 0.8 / 0.2，只是起点换成用户填的价位。swing/extreme/head 全部由服务端从告警 `extra.detail` 读，App 传不进任何金额口径。

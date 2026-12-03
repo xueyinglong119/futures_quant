@@ -47,9 +47,55 @@ type AlertItem = {
     provisional?: boolean;
     strict?: boolean;
     conflict?: boolean;
+    daily_brief?: boolean;
+    daily_brief_priority?: boolean;
+    daily_brief_note?: string;
     tf_conflict?: TfConflict;
     detail?: HsDetail;
   };
+};
+
+type BriefItem = {
+  raw: string;
+  names: string[];
+  product_codes: string[];
+  direction: string;
+  direction_text: string;
+  pattern: string;
+  pattern_text: string;
+  duration?: string | null;
+  forming?: boolean;
+  priority?: boolean;
+  note?: string;
+  ok?: boolean;
+  error?: string;
+};
+
+type BriefMatch = {
+  alert_id: string;
+  symbol: string;
+  name: string;
+  kind: string;
+  duration?: string;
+  bar_time?: string;
+  reason?: string;
+  priority?: boolean;
+  forming?: boolean;
+  brief_note?: string;
+  direction_text?: string;
+  pattern_text?: string;
+  matched_at?: string;
+};
+
+type BriefData = {
+  day: string;
+  text: string;
+  items: BriefItem[];
+  updated_at?: string;
+  window_open?: boolean;
+  match_after?: string;
+  matches: BriefMatch[];
+  message?: string;
 };
 
 // 服务端 core/tf_conflict.py 的 verdict：action 是 allow / downgrade / block
@@ -232,6 +278,9 @@ function productNameFromSymbol(symbol: string): string {
     OI: "菜油",
     AP: "苹果",
     CJ: "红枣",
+    SF: "硅铁",
+    SM: "锰硅",
+    FG: "玻璃",
   };
   const name = map[code] || map[code.toLowerCase()] || map[code.toUpperCase()] || code;
   return symbol.startsWith("KQ.m@") ? `${name}主连` : name;
@@ -346,7 +395,7 @@ function barCloseText(barTime: string, durationSec?: number): string {
 }
 
 function App() {
-  const [tab, setTab] = useState<AlertMode | "board" | "settings">("alerts");
+  const [tab, setTab] = useState<AlertMode | "board" | "brief" | "hits" | "settings">("alerts");
   const [apiBase, setApiBase] = useState(DEFAULT_API);
   const [apiInput, setApiInput] = useState(DEFAULT_API);
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
@@ -357,6 +406,11 @@ function App() {
   const [board, setBoard] = useState<BoardData | null>(null);
   const [boardError, setBoardError] = useState("");
   const [boardLoading, setBoardLoading] = useState(false);
+  const [brief, setBrief] = useState<BriefData | null>(null);
+  const [briefText, setBriefText] = useState("");
+  const [briefLoading, setBriefLoading] = useState(false);
+  const [briefSaving, setBriefSaving] = useState(false);
+  const [briefError, setBriefError] = useState("");
   const [tf, setTf] = useState("");
   const [alertMode, setAlertMode] = useState<AlertMode>("alerts");
   const [search, setSearch] = useState("");
@@ -446,6 +500,45 @@ function App() {
     }
   }, [base]);
 
+  const fetchBrief = useCallback(async () => {
+    setBriefLoading(true);
+    try {
+      const resp = await fetch(`${base}/api/daily-brief`);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data: BriefData = await resp.json();
+      setBrief(data);
+      setBriefText(data.text || "");
+      setBriefError("");
+    } catch (e) {
+      setBriefError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBriefLoading(false);
+    }
+  }, [base]);
+
+  const saveBrief = useCallback(async () => {
+    setBriefSaving(true);
+    try {
+      const resp = await fetch(`${base}/api/daily-brief`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: briefText }),
+      });
+      const body = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(typeof body.detail === "string" ? body.detail : `HTTP ${resp.status}`);
+      }
+      setBrief(body as BriefData);
+      setBriefText((body as BriefData).text || briefText);
+      setBriefError("");
+      Alert.alert("已保存", (body as BriefData).message || "汇总已解析");
+    } catch (e) {
+      setBriefError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBriefSaving(false);
+    }
+  }, [base, briefText]);
+
   const setupPush = useCallback(async () => {
     try {
       const msg = await registerForPush(base);
@@ -474,6 +567,8 @@ function App() {
   const refreshCurrent = () => {
     if (tab === "board") {
       fetchBoard(boardDay || undefined);
+    } else if (tab === "brief" || tab === "hits") {
+      fetchBrief();
     } else {
       setLoading(true);
       fetchAlerts();
@@ -490,10 +585,17 @@ function App() {
     setLoading(true);
     fetchAlerts();
     setupPush();
-    const timer = setInterval(fetchAlerts, 15000);
+    const timer = setInterval(() => {
+      fetchAlerts();
+      // 对照页也跟着刷，14:45 后新命中能看见
+      if (tab === "hits" || tab === "brief") {
+        fetchBrief();
+      }
+    }, 15000);
     const sub = AppState.addEventListener("change", (next) => {
       if (appState.current.match(/inactive|background/) && next === "active") {
         fetchAlerts();
+        if (tab === "hits" || tab === "brief") fetchBrief();
       }
       appState.current = next;
     });
@@ -501,7 +603,7 @@ function App() {
       clearInterval(timer);
       sub.remove();
     };
-  }, [fetchAlerts, setupPush]);
+  }, [fetchAlerts, fetchBrief, setupPush, tab]);
 
   return (
     <SafeAreaView style={styles.root}>
@@ -533,6 +635,24 @@ function App() {
             }}
           >
             <Text style={styles.tabText}>看板</Text>
+          </Pressable>
+          <Pressable
+            style={[styles.tab, tab === "brief" ? styles.tabOn : null]}
+            onPress={() => {
+              setTab("brief");
+              fetchBrief();
+            }}
+          >
+            <Text style={styles.tabText}>汇总</Text>
+          </Pressable>
+          <Pressable
+            style={[styles.tab, tab === "hits" ? styles.tabOn : null]}
+            onPress={() => {
+              setTab("hits");
+              fetchBrief();
+            }}
+          >
+            <Text style={styles.tabText}>对照</Text>
           </Pressable>
           <Pressable
             style={[styles.tab, tab === "settings" ? styles.tabOn : null]}
@@ -577,6 +697,24 @@ function App() {
           base={base}
           onSelect={(day) => fetchBoard(day)}
           onClosed={() => fetchBoard(boardDay || undefined)}
+        />
+      ) : tab === "brief" ? (
+        <BriefEditPane
+          brief={brief}
+          text={briefText}
+          loading={briefLoading}
+          saving={briefSaving}
+          error={briefError}
+          onChangeText={setBriefText}
+          onSave={saveBrief}
+          onRefresh={fetchBrief}
+        />
+      ) : tab === "hits" ? (
+        <BriefHitsPane
+          brief={brief}
+          loading={briefLoading}
+          error={briefError}
+          onRefresh={fetchBrief}
         />
       ) : (
         <>
@@ -804,6 +942,12 @@ function AlertCard({ item, base }: { item: AlertItem; base: string }) {
             {conflictText(item.extra.tf_conflict)}
           </Text>
         ) : null}
+        {item.extra?.daily_brief ? (
+          <Text style={styles.briefHitBadge}>
+            {item.extra.daily_brief_priority ? "每日对照·重点" : "每日对照"}
+            {item.extra.daily_brief_note ? ` · ${item.extra.daily_brief_note}` : ""}
+          </Text>
+        ) : null}
         <Text style={styles.detailHint}>{open ? "收起执行详情 ▲" : "查看执行详情 ▼"}</Text>
       </Pressable>
       {open ? (
@@ -899,6 +1043,132 @@ function AlertCard({ item, base }: { item: AlertItem; base: string }) {
 function pnlColor(value: number | null | undefined): string {
   if (value === null || value === undefined || value === 0) return "#F4F0E8";
   return value > 0 ? "#FF6B6B" : "#3DDC97";
+}
+
+function BriefEditPane({
+  brief,
+  text,
+  loading,
+  saving,
+  error,
+  onChangeText,
+  onSave,
+  onRefresh,
+}: {
+  brief: BriefData | null;
+  text: string;
+  loading: boolean;
+  saving: boolean;
+  error: string;
+  onChangeText: (v: string) => void;
+  onSave: () => void;
+  onRefresh: () => void;
+}) {
+  const items = brief?.items ?? [];
+  return (
+    <ScrollView contentContainerStyle={styles.list} keyboardShouldPersistTaps="handled">
+      <Text style={styles.meta}>
+        按行写今天看法，例如「菜粕看跌，头肩顶」「PVC，PTA看跌，头肩顶形成中」「燃油看涨，2小时头肩底，重点」。
+        {brief?.match_after ? ` ${brief.match_after} 后与系统告警对照。` : " 14:45 后与系统告警对照。"}
+      </Text>
+      <TextInput
+        style={styles.briefInput}
+        value={text}
+        onChangeText={onChangeText}
+        multiline
+        textAlignVertical="top"
+        placeholder={"菜粕看跌，头肩顶\n棉花看跌，头肩顶，重点\n硅铁看涨，日线头肩底"}
+        placeholderTextColor="#7A8B9A"
+        autoCorrect={false}
+      />
+      <View style={styles.row}>
+        <Pressable style={[styles.btn, saving ? { opacity: 0.6 } : null]} onPress={onSave} disabled={saving}>
+          <Text style={styles.btnText}>{saving ? "保存中…" : "保存汇总"}</Text>
+        </Pressable>
+        <Pressable style={[styles.btn, styles.chipGhost]} onPress={onRefresh}>
+          <Text style={styles.btnText}>重新加载</Text>
+        </Pressable>
+      </View>
+      {loading ? <ActivityIndicator color="#E8B86D" style={{ marginTop: 12 }} /> : null}
+      {error ? <Text style={styles.error}>汇总失败：{error}</Text> : null}
+      {brief?.message ? <Text style={styles.meta}>{brief.message}</Text> : null}
+      {brief?.updated_at ? <Text style={styles.meta}>上次保存 {brief.updated_at}</Text> : null}
+      <Text style={[styles.label, { marginTop: 16 }]}>识别结果（{items.length}）</Text>
+      {items.length === 0 && !loading ? (
+        <Text style={styles.empty}>还没有可识别的条目。</Text>
+      ) : null}
+      {items.map((it, idx) => (
+        <View key={`${it.raw}-${idx}`} style={[styles.alert, it.ok === false ? styles.briefBad : null]}>
+          <Text style={styles.alertTitle}>
+            {(it.names || []).join("、") || "未识别品种"}
+            {it.direction_text ? ` · ${it.direction_text}` : ""}
+            {it.pattern_text ? ` · ${it.pattern_text}` : ""}
+            {it.duration ? ` · ${it.duration}` : ""}
+            {it.priority ? " · 重点" : ""}
+            {it.forming ? " · 形成中" : ""}
+          </Text>
+          <Text style={styles.alertCode}>{(it.product_codes || []).join(", ")}</Text>
+          <Text style={styles.alertReason}>{it.note || it.raw}</Text>
+          {it.error ? <Text style={styles.error}>{it.error}</Text> : null}
+        </View>
+      ))}
+    </ScrollView>
+  );
+}
+
+function BriefHitsPane({
+  brief,
+  loading,
+  error,
+  onRefresh,
+}: {
+  brief: BriefData | null;
+  loading: boolean;
+  error: string;
+  onRefresh: () => void;
+}) {
+  const matches = brief?.matches ?? [];
+  return (
+    <ScrollView contentContainerStyle={styles.list}>
+      <View style={styles.row}>
+        <Text style={[styles.meta, { flex: 1, marginTop: 0 }]}>
+          {brief?.window_open
+            ? `对照窗口已开（${brief.match_after || "14:45"} 后）· ${brief.message || ""}`
+            : `未到对照时间（${brief?.match_after || "14:45"} 后才匹配）。可先写「汇总」。`}
+        </Text>
+        <Pressable style={[styles.btn, styles.chipGhost]} onPress={onRefresh}>
+          <Text style={styles.btnText}>刷新</Text>
+        </Pressable>
+      </View>
+      {loading ? <ActivityIndicator color="#E8B86D" style={{ marginTop: 12 }} /> : null}
+      {error ? <Text style={styles.error}>对照失败：{error}</Text> : null}
+      {matches.length === 0 && !loading ? (
+        <Text style={styles.empty}>
+          {brief?.window_open
+            ? "暂无与汇总一致的告警，尾盘可继续刷新。"
+            : "到点后命中会列在这里，并标记到对应告警上。"}
+        </Text>
+      ) : null}
+      {matches.map((m) => (
+        <View
+          key={m.alert_id}
+          style={[styles.alert, m.priority ? styles.briefPriority : styles.briefHit]}
+        >
+          <Text style={styles.alertTitle}>
+            {m.name}
+            {m.duration ? ` · ${m.duration}` : ""} · {m.kind}
+            {m.priority ? " · 重点" : ""}
+          </Text>
+          <Text style={styles.alertCode}>{m.symbol}</Text>
+          <Text style={styles.alertTime}>
+            汇总：{m.brief_note || `${m.direction_text || ""} ${m.pattern_text || ""}`}
+          </Text>
+          <Text style={styles.alertTime}>K线 {m.bar_time || "—"}　命中 {m.matched_at || "—"}</Text>
+          {m.reason ? <Text style={styles.alertReason}>{m.reason}</Text> : null}
+        </View>
+      ))}
+    </ScrollView>
+  );
 }
 
 function BoardPane({
@@ -1096,6 +1366,33 @@ const styles = StyleSheet.create({
   alertReason: { color: "#D7E0E8", marginTop: 8, lineHeight: 20 },
   conflictBlock: { color: "#FF8A8A", backgroundColor: "#3A1420", borderWidth: 1, borderColor: "#7A2B3A", borderRadius: 6, paddingHorizontal: 8, paddingVertical: 5, marginTop: 8, fontSize: 12, fontWeight: "700" },
   conflictWarn: { color: "#E8B86D", backgroundColor: "#33291A", borderWidth: 1, borderColor: "#6B5327", borderRadius: 6, paddingHorizontal: 8, paddingVertical: 5, marginTop: 8, fontSize: 12 },
+  briefHitBadge: {
+    color: "#0B1F33",
+    backgroundColor: "#E8B86D",
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    marginTop: 8,
+    fontSize: 12,
+    fontWeight: "700",
+    overflow: "hidden",
+  },
+  briefInput: {
+    minHeight: 180,
+    backgroundColor: "#0B1F33",
+    color: "#F4F0E8",
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderWidth: 1,
+    borderColor: "#2A4A66",
+    fontSize: 15,
+    lineHeight: 22,
+    marginTop: 8,
+  },
+  briefHit: { borderLeftColor: "#E8B86D" },
+  briefPriority: { borderLeftColor: "#C45C26" },
+  briefBad: { borderLeftColor: "#FF8F8F" },
   detailHint: { color: "#E8B86D", marginTop: 8, fontSize: 12, fontWeight: "600" },
   chartImg: {
     width: "100%",

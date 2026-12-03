@@ -290,6 +290,7 @@ class DbHsMonitor:
         prov_pending = self._provisional_keys(marks, now)
         pending.extend(prov_pending)
         if not pending:
+            self._refresh_daily_brief()
             return 0
         t0 = time.perf_counter()
         results = self._detect(conn, pending)
@@ -356,7 +357,53 @@ class DbHsMonitor:
             f"{self._scan_stats(results)} 用时 {scan_sec:.2f}s",
             flush=True,
         )
+        self._refresh_daily_brief()
         return alerts
+
+    def _refresh_daily_brief(self) -> None:
+        """14:45 后对照每日汇总与告警；新命中打标并推送（约每分钟一次）。"""
+        now = time.monotonic()
+        last = getattr(self, "_brief_check_at", 0.0)
+        if now - last < 60.0:
+            return
+        self._brief_check_at = now
+        try:
+            from core.alert_store import Alert, list_alerts
+            from core.daily_brief import refresh_matches_if_due
+            from core.push_notify import send_alert_push
+
+            brief_hit = refresh_matches_if_due()
+            if not brief_hit or not brief_hit.get("new_matches"):
+                return
+            by_id = {
+                str(a.get("id")): a
+                for a in list_alerts(limit=200, include_superseded=True)
+            }
+            for hit in brief_hit["new_matches"]:
+                raw = by_id.get(str(hit.get("alert_id") or ""))
+                if not raw:
+                    continue
+                alert = Alert(
+                    id=str(raw["id"]),
+                    symbol=str(raw.get("symbol") or ""),
+                    kind=f"每日对照·{raw.get('kind') or ''}",
+                    reason=f"汇总「{hit.get('brief_note') or ''}」与系统形态一致",
+                    bar_time=str(raw.get("bar_time") or ""),
+                    created_at=str(raw.get("created_at") or ""),
+                    read=bool(raw.get("read")),
+                    extra=dict(raw.get("extra") or {}),
+                )
+                try:
+                    send_alert_push(alert)
+                except Exception:
+                    traceback.print_exc()
+                print(
+                    f"[monitor] 每日对照命中 {hit.get('name')} "
+                    f"{hit.get('duration')} {hit.get('kind')}",
+                    flush=True,
+                )
+        except Exception:
+            traceback.print_exc()
 
     def _deliver_provisional(self, res: KeyResult) -> int:
         """抢跑告警：只落盘推送，不喂模拟盘 —— 那根 K 还没收线，价格随时会走样。
