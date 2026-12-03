@@ -721,7 +721,13 @@ class RealtimePipeline:
     def _maybe_refresh_session_from_1m(
         self, conn, symbol: str, fresh_1m: list[dict]
     ) -> None:
-        """1m 收盘落在小节边界时，重算并写入会话周期，再跑头肩。"""
+        """1m 收盘落在小节边界时，重算并写入会话周期，再跑头肩。
+
+        抢跑窗（14:45–15:00 / 22:30–23:00）内改为**每分钟**重算：
+        否则末根 1h/2h 半截 K 会停在上一触发点（如 14:44），抢跑扫到的是过期 OHLC。
+        """
+        from core.hs_monitor import in_provisional_window
+
         need = False
         pivot: datetime | None = None
         for row in fresh_1m:
@@ -733,7 +739,8 @@ class RealtimePipeline:
             if not _in_beijing_session(bj):
                 # 库内若是 UTC，换到北京再比
                 bj = stored + timedelta(hours=8)
-            if bj.time().replace(second=0, microsecond=0) in _SESSION_REFRESH_MINUTES:
+            tick = bj.time().replace(second=0, microsecond=0)
+            if tick in _SESSION_REFRESH_MINUTES or in_provisional_window(bj):
                 need = True
                 pivot = bj
         if not need or pivot is None:

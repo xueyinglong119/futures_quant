@@ -77,6 +77,7 @@ class DbHsMonitor:
         self.broker: PaperBroker | None = None
         self._seen: dict[tuple[str, int], datetime] = {}
         self._prov_minute: tuple[int, ...] | None = None
+        self._prov_refresh_minute: tuple[int, ...] | None = None
         self._primed = False
 
     def run_forever(self) -> None:
@@ -208,10 +209,38 @@ class DbHsMonitor:
             pending.append((symbol, dur, False))
         return pending
 
+    def _refresh_session_for_provisional(self, conn, symbols: list[str], now: datetime) -> None:
+        """抢跑窗内每分钟用最新 1m 重算 30m/1h/2h，半截末根才跟得上现价。"""
+        if not in_provisional_window(now):
+            self._prov_refresh_minute = None
+            return
+        minute = (now.year, now.month, now.day, now.hour, now.minute)
+        if self._prov_refresh_minute == minute:
+            return
+        self._prov_refresh_minute = minute
+        from core.session_rebuild import refresh_symbol_session_recent
+
+        t0 = time.perf_counter()
+        ok = 0
+        for symbol in symbols:
+            try:
+                refresh_symbol_session_recent(
+                    conn, symbol, around=now, tfs=("30m", "1h", "2h")
+                )
+                ok += 1
+            except Exception:
+                traceback.print_exc()
+        print(
+            f"[monitor] 抢跑窗刷会话K symbols={ok}/{len(symbols)} "
+            f"{time.perf_counter() - t0:.1f}s @ {now:%H:%M}",
+            flush=True,
+        )
+
     def _provisional_keys(self, marks: dict, now: datetime) -> list[tuple[str, int, bool]]:
         """收盘前 15 分钟，把还开着的 30m/1h/2h 半截 K 也送去检测，只出抢跑提醒。
 
         半截 K 的内容每根 1 分钟才变一次，所以按分钟节流，别在 0.5s 的轮询里重复审。
+        会话合成在窗内已改为每分钟重算（见 `_refresh_session_for_provisional`）。
         """
         if not in_provisional_window(now):
             self._prov_minute = None
@@ -284,8 +313,10 @@ class DbHsMonitor:
             except Exception:
                 traceback.print_exc()
 
-        marks = load_watermarks(conn, HS_MONITOR_DURATIONS, symbols)
         now = datetime.now(TZ).replace(tzinfo=None)
+        # 抢跑窗：先按分钟重算半截会话 K，再读水位，避免扫到上一触发点的过期 OHLC
+        self._refresh_session_for_provisional(conn, symbols, now)
+        marks = load_watermarks(conn, HS_MONITOR_DURATIONS, symbols)
         pending = self._pending_keys(marks)
         prov_pending = self._provisional_keys(marks, now)
         pending.extend(prov_pending)
