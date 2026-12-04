@@ -112,6 +112,25 @@ def feedback(
     return out
 
 
+def feedback_by_id(
+    store, cid: str, my_label: str, my_reason: str,
+    *, model_first: str = "", golden: bool | None = None,
+) -> dict[str, Any]:
+    """对已存在的判例（如导入的 PENDING 卡片）改结论+理由，不重建点位。"""
+    old = store.get(cid)
+    if not old:
+        raise SystemExit(f"找不到判例 {cid}")
+    store.update_label(cid, my_label, my_reason, model_first, golden)
+    out: dict[str, Any] = {"case_id": cid, "label": my_label}
+    prev_model = model_first or old.get("model_first") or ""
+    if prev_model and prev_model != my_label:
+        diff = propose_rule_patch(my_reason, store.read_rules())
+        if diff:
+            out["rule_patch"] = diff
+            out["note"] = "规则与你的终审冲突，已给出改动建议；确认后才写入手册并升版本"
+    return out
+
+
 def propose_rule_patch(my_reason: str, rules_md: str) -> str | None:
     """让模型比对「你的理由」与现有手册，给出 diff 或 NONE。manual 模式返回 None。"""
     prompt = (

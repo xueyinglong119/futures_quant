@@ -33,7 +33,8 @@ def _case_from_alert(alert_id: str) -> dict[str, Any]:
         if not detail:
             raise SystemExit(f"告警 {alert_id} 没有 detail 关键点，无法转判例")
         period = extra.get("duration") or str(extra.get("duration_sec", ""))
-        return case_from_detail(detail, a.get("symbol", ""), period)
+        img = f"/api/alerts/{a['id']}/chart.png" if a.get("id") else ""
+        return case_from_detail(detail, a.get("symbol", ""), period, img_path=img)
     raise SystemExit(f"找不到告警 {alert_id}")
 
 
@@ -80,7 +81,8 @@ def _import_alerts(store, limit: int, since: str) -> None:
             skipped_no_detail += 1
             continue
         period = extra.get("duration") or str(extra.get("duration_sec", ""))
-        case = case_from_detail(detail, a.get("symbol", ""), period)
+        img = f"/api/alerts/{a['id']}/chart.png" if a.get("id") else ""
+        case = case_from_detail(detail, a.get("symbol", ""), period, img_path=img)
         cid = case["id"]
         if cid in seen:
             continue
@@ -116,12 +118,19 @@ def main(argv: list[str] | None = None) -> None:
     p_imp.add_argument("--limit", type=int, default=2000)
     p_imp.add_argument("--since", default="", help="只导入该日期(YYYY-MM-DD)之后的告警，可空")
 
+    p_pend = sub.add_parser("pending")
+    p_pend.add_argument("--pattern")
+    p_pend.add_argument("--period")
+    p_pend.add_argument("--limit", type=int, default=200)
+
     for name in ("add", "review", "feedback"):
         p = sub.add_parser(name)
         p.add_argument("--points")
         p.add_argument("--alert-id", dest="alert_id")
-        if name in ("review",):
+        if name == "review":
             p.add_argument("--from-file")
+        if name == "feedback":
+            p.add_argument("--case-id", dest="case_id", help="对已有判例(如pending卡片)直接批注")
         if name in ("add", "feedback"):
             p.add_argument("--label", required=True)
             p.add_argument("--reason", required=True)
@@ -147,6 +156,18 @@ def main(argv: list[str] | None = None) -> None:
             print(f"共 {len(rows)} 条")
         elif args.cmd == "import-alerts":
             _import_alerts(store, args.limit, args.since)
+        elif args.cmd == "pending":
+            rows = store.query(pattern=args.pattern, period=args.period)
+            rows = [r for r in rows if r.get("label") in (None, "", "PENDING")]
+            rows.sort(key=lambda r: (r.get("period"), r.get("pattern"), r["id"]))
+            for r in rows[: args.limit]:
+                img = r.get("img_path") or ""
+                g = lambda v: f"{v:g}" if isinstance(v, (int, float)) else "-"  # noqa: E731
+                print(f"{r['id']} | {r['symbol']} {r['period']} {r['pattern']} | "
+                      f"LS={g(r['p_ls'])} H={g(r['p_head'])} RS={g(r['p_rs'])} "
+                      f"颈={g(r['p_neck1'])}/{g(r['p_neck2'])} 跨度={r['bar_span']}"
+                      + (f" | 图 {img}" if img else ""))
+            print(f"待审 {len(rows)} 条（显示 {min(len(rows), args.limit)}）")
         elif args.cmd == "review":
             case = _resolve_case(args)
             verdict_text = None
@@ -169,9 +190,16 @@ def main(argv: list[str] | None = None) -> None:
             print(f"已入库: {cid}  label={args.label}"
                   + ("  [黄金集]" if args.golden else ""))
         elif args.cmd == "feedback":
-            case = _resolve_case(args)
-            out = agent.feedback(case, store, args.label, args.reason,
-                                 model_first=args.model_first, golden=args.golden)
+            if getattr(args, "case_id", None):
+                out = agent.feedback_by_id(
+                    store, args.case_id, args.label, args.reason,
+                    model_first=args.model_first,
+                    golden=True if args.golden else None,
+                )
+            else:
+                case = _resolve_case(args)
+                out = agent.feedback(case, store, args.label, args.reason,
+                                     model_first=args.model_first, golden=args.golden)
             print(json.dumps(out, ensure_ascii=False, indent=2))
         elif args.cmd == "regression":
             print(json.dumps(agent.regression(store), ensure_ascii=False, indent=2))

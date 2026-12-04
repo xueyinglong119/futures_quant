@@ -128,6 +128,20 @@ class CaseStore:
         r = self.conn.execute("SELECT * FROM cases WHERE id=?", (cid,)).fetchone()
         return dict(r) if r else None
 
+    def update_label(self, cid: str, label: str, my_reason: str,
+                     model_first: str = "", golden: bool | None = None) -> bool:
+        """在已有判例上改结论/理由（保持点位与特征不变）。用于对 PENDING 卡片批注。"""
+        sql = "UPDATE cases SET label=?, my_reason=?, model_first=?"
+        args: list[Any] = [label, my_reason, model_first]
+        if golden is not None:
+            sql += ", golden=?"
+            args.append(1 if golden else 0)
+        sql += " WHERE id=?"
+        args.append(cid)
+        cur = self.conn.execute(sql, args)
+        self.conn.commit()
+        return cur.rowcount > 0
+
     def golden_ids(self) -> list[str]:
         rows = self.conn.execute("SELECT id FROM cases WHERE golden=1").fetchall()
         return [r["id"] for r in rows]
