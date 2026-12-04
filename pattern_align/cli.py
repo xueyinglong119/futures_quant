@@ -6,8 +6,9 @@
   add     --points/--alert-id --label --reason [--golden]
   review  --points/--alert-id [--from-file verdict.json]
   feedback --points/--alert-id --label --reason [--model-first] [--golden]
+  import-alerts [--limit N] [--since YYYY-MM-DD]   # 历史告警批量导入为 PENDING
   regression
-  list    [--pattern] [--period]
+  list    [--pattern] [--period] [--label]
 """
 
 from __future__ import annotations
@@ -60,6 +61,44 @@ def _resolve_case(args) -> dict[str, Any]:
     raise SystemExit("需要 --points <json> 或 --alert-id <id>")
 
 
+def _import_alerts(store, limit: int, since: str) -> None:
+    """把历史告警批量导入为 PENDING 判例（不参与召回），等你逐条 feedback 加结论+理由。
+
+    幂等：已带结论(PASS/REJECT/WEAK)的不会被覆盖；只补 PENDING / 缺的。
+    """
+    from core.alert_store import list_alerts  # 延迟导入
+
+    alerts = list_alerts(limit=limit, include_superseded=False)
+    pend = skipped_no_detail = skipped_labeled = skipped_pending = 0
+    seen: set[str] = set()
+    for a in alerts:
+        if since and str(a.get("bar_time") or "")[:10] < since:
+            continue
+        extra = a.get("extra") or {}
+        detail = extra.get("detail") or {}
+        if not detail:
+            skipped_no_detail += 1
+            continue
+        period = extra.get("duration") or str(extra.get("duration_sec", ""))
+        case = case_from_detail(detail, a.get("symbol", ""), period)
+        cid = case["id"]
+        if cid in seen:
+            continue
+        seen.add(cid)
+        existing = store.get(cid)
+        if existing is not None:
+            if existing.get("label") not in (None, "", "PENDING"):
+                skipped_labeled += 1
+            else:
+                skipped_pending += 1
+            continue
+        store.insert_case(case, label="PENDING", my_reason="")
+        pend += 1
+    print(f"导入 PENDING {pend} 条 | 跳过(无关键点) {skipped_no_detail} | "
+          f"跳过(已审过) {skipped_labeled} | 跳过(已在库) {skipped_pending} | "
+          f"库内共 {store.count()} 条")
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="pattern_align")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -71,6 +110,11 @@ def main(argv: list[str] | None = None) -> None:
     p_list = sub.add_parser("list")
     p_list.add_argument("--pattern")
     p_list.add_argument("--period")
+    p_list.add_argument("--label")
+
+    p_imp = sub.add_parser("import-alerts")
+    p_imp.add_argument("--limit", type=int, default=2000)
+    p_imp.add_argument("--since", default="", help="只导入该日期(YYYY-MM-DD)之后的告警，可空")
 
     for name in ("add", "review", "feedback"):
         p = sub.add_parser(name)
@@ -95,10 +139,14 @@ def main(argv: list[str] | None = None) -> None:
             print(store.read_rules())
         elif args.cmd == "list":
             rows = store.query(pattern=args.pattern, period=args.period)
+            if args.label:
+                rows = [r for r in rows if r.get("label") == args.label]
             for r in rows:
                 print(f"{r['id']} | {r['symbol']} {r['period']} {r['pattern']} "
                       f"| {r['label']} | {r['my_reason']}")
             print(f"共 {len(rows)} 条")
+        elif args.cmd == "import-alerts":
+            _import_alerts(store, args.limit, args.since)
         elif args.cmd == "review":
             case = _resolve_case(args)
             verdict_text = None

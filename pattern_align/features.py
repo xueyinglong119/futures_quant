@@ -5,12 +5,26 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 from typing import Any
 
 import numpy as np
 
 PATTERN_TF_SUFFIX = {"top": "hs_top", "bottom": "hs_bottom"}
+
+
+def _case_id(symbol: str, period: str, pattern: str, detail: dict[str, Any]) -> str:
+    """确定性 id：同一形态（import 与后续 feedback）落到同一个 case，不会重复。"""
+    pid = str(detail.get("pattern_id") or "")
+    if pid:
+        raw = f"{symbol}|{period}|{pid}"
+    else:
+        raw = (
+            f"{symbol}|{period}|{pattern}|{detail.get('left_time')}|"
+            f"{detail.get('head_time')}|{detail.get('right_time')}|{detail.get('head')}"
+        )
+    return "a_" + hashlib.sha1(raw.encode("utf-8")).hexdigest()[:14]
 
 
 def _depth(p_head: float, neck1: float, neck2: float) -> float:
@@ -75,6 +89,7 @@ def case_from_detail(
     span = (int(ri) - int(li) + 1) if (li is not None and ri is not None) else 0
 
     case = {
+        "id": _case_id(symbol, period, pattern, detail),
         "symbol": symbol,
         "period": period,
         "pattern": pattern,
