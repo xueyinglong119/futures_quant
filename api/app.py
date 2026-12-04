@@ -393,6 +393,59 @@ def alerts_page() -> FileResponse:
     return FileResponse(page)
 
 
+class _PaVerdict(BaseModel):
+    label: Literal["PASS", "REJECT", "WEAK"]
+    reason: str = ""
+    golden: bool = False
+
+
+def _pa_store():
+    from pattern_align.store import CaseStore  # 局部导入，避免无库时影响启动
+
+    return CaseStore()
+
+
+@app.get("/pa")
+def pa_review_page() -> FileResponse:
+    page = WEB_DIR / "pa.html"
+    if not page.is_file():
+        raise HTTPException(status_code=404, detail="审批页不存在")
+    return FileResponse(page)
+
+
+@app.get("/api/pa/pending")
+def api_pa_pending(
+    pattern: str | None = None,
+    period: str | None = None,
+    limit: int = Query(200, ge=1, le=1000),
+) -> dict[str, Any]:
+    """待审判例（PENDING）：点位 + 图表链接，供审批页展示。"""
+    store = _pa_store()
+    try:
+        rows = store.query(pattern=pattern, period=period)
+        rows = [r for r in rows if r.get("label") in (None, "", "PENDING")]
+        rows.sort(key=lambda r: (r.get("period") or "", r.get("pattern") or "", r["id"]))
+        total = len(rows)
+        for r in rows:
+            r.pop("feat_json", None)
+        return {"count": total, "cases": rows[:limit]}
+    finally:
+        store.close()
+
+
+@app.post("/api/pa/case/{cid}/verdict")
+def api_pa_verdict(cid: str, body: _PaVerdict) -> dict[str, Any]:
+    """提交我的终审：写 label + 理由（+黄金集）。"""
+    store = _pa_store()
+    try:
+        if store.get(cid) is None:
+            raise HTTPException(status_code=404, detail="判例不存在")
+        ok = store.update_label(cid, body.label, body.reason, golden=body.golden)
+        return {"ok": bool(ok), "case_id": cid, "label": body.label}
+    finally:
+        store.close()
+
+
 @app.get("/api/paper")
 def api_paper(limit: int = Query(50, ge=1, le=200)) -> dict[str, Any]:
     """模拟账户：本金、持仓、每笔开仓手续费和盈亏。"""

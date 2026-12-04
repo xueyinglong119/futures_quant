@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>形态审批 · PA</title>
+<style>
+  :root { --bg:#0f1216; --panel:#171c22; --line:#2a323c; --fg:#e6edf3; --mut:#8b98a5;
+          --pass:#2ea043; --reject:#da3633; --weak:#d29922; --sel:#1f6feb; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.5 -apple-system,Segoe UI,Roboto,"PingFang SC","Microsoft YaHei",monospace;
+         background:var(--bg); color:var(--fg); }
+  header { display:flex; gap:12px; align-items:center; padding:10px 16px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  header h1 { font-size:15px; margin:0 12px 0 0; }
+  select,button,textarea,input { font:inherit; color:var(--fg); background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:5px 8px; }
+  button { cursor:pointer; }
+  button:hover { border-color:var(--sel); }
+  #count { color:var(--mut); margin-left:auto; }
+  main { display:grid; grid-template-columns: 340px 1fr; height:calc(100vh - 55px); }
+  #list { overflow:auto; border-right:1px solid var(--line); }
+  .item { padding:8px 12px; border-bottom:1px solid var(--line); cursor:pointer; }
+  .item:hover { background:#1b2129; }
+  .item.sel { background:#13233a; border-left:3px solid var(--sel); }
+  .item .t { font-weight:600; }
+  .item .s { color:var(--mut); font-size:12px; }
+  .tag { display:inline-block; padding:0 6px; border-radius:4px; font-size:12px; }
+  .tag.hs_top,.tag.triple_top { background:#3a1d1d; color:#ff9b9b; }
+  .tag.hs_bottom,.tag.triple_bottom { background:#15301d; color:#7ee2a8; }
+  #detail { padding:16px; overflow:auto; }
+  #detail.empty { color:var(--mut); }
+  .chart { background:#000; border:1px solid var(--line); border-radius:8px; max-width:100%; }
+  .pts { margin:12px 0; color:var(--mut); font-size:13px; }
+  .pts b { color:var(--fg); }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:10px 0; }
+  label.verdict { padding:6px 14px; border:1px solid var(--line); border-radius:6px; cursor:pointer; }
+  label.verdict input { display:none; }
+  label.verdict.PASS:has(input:checked){ background:var(--pass); border-color:var(--pass); }
+  label.verdict.REJECT:has(input:checked){ background:var(--reject); border-color:var(--reject); }
+  label.verdict.WEAK:has(input:checked){ background:var(--weak); border-color:var(--weak); color:#111; }
+  textarea { width:100%; min-height:90px; resize:vertical; }
+  .hint { color:var(--mut); font-size:12px; }
+  #submit { background:var(--sel); border-color:var(--sel); font-weight:600; padding:8px 20px; }
+  #skip { padding:8px 16px; }
+  kbd { background:#222b34; border:1px solid var(--line); border-radius:4px; padding:0 5px; font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>形态审批</h1>
+  <select id="fPattern">
+    <option value="">全部类型</option>
+    <option value="hs_top">头肩顶</option>
+    <option value="hs_bottom">头肩底</option>
+    <option value="triple_top">三重顶</option>
+    <option value="triple_bottom">三重底</option>
+  </select>
+  <select id="fPeriod">
+    <option value="">全部周期</option>
+    <option>1m</option><option>5m</option><option>30m</option><option>1h</option><option>2h</option><option>1d</option>
+  </select>
+  <button id="reload">刷新</button>
+  <span class="hint">快捷键：<kbd>1</kbd>PASS <kbd>2</kbd>REJECT <kbd>3</kbd>WEAK <kbd>G</kbd>黄金 <kbd>Ctrl+Enter</kbd>提交 <kbd>S</kbd>跳过</span>
+  <span id="count">…</span>
+</header>
+<main>
+  <div id="list"></div>
+  <div id="detail" class="empty">左侧选一条开始审</div>
+</main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+let cases = [], cur = null, curIdx = -1;
+
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+const num = (v) => (v === null || v === undefined || v === "") ? "-" : Math.round(Number(v));
+const KIND = { hs_top:"头肩顶", hs_bottom:"头肩底", triple_top:"三重顶", triple_bottom:"三重底" };
+
+async function load() {
+  const q = new URLSearchParams();
+  if ($("#fPattern").value) q.set("pattern", $("#fPattern").value);
+  if ($("#fPeriod").value) q.set("period", $("#fPeriod").value);
+  const r = await fetch("/api/pa/pending?" + q.toString());
+  const b = await r.json();
+  cases = b.cases || [];
+  $("#count").textContent = `待审 ${b.count ?? cases.length} 条`;
+  renderList();
+  if (cases.length) select(0); else { cur = null; renderDetail(); }
+}
+
+function renderList() {
+  const el = $("#list");
+  el.innerHTML = cases.map((c, i) => `
+    <div class="item ${i===curIdx?'sel':''}" data-i="${i}">
+      <div class="t"><span class="tag ${esc(c.pattern)}">${esc(KIND[c.pattern]||c.pattern)}</span>
+        ${esc(c.symbol)} · ${esc(c.period)}</div>
+      <div class="s">${esc(c.id)}</div>
+    </div>`).join("");
+  el.querySelectorAll(".item").forEach(n => n.onclick = () => select(+n.dataset.i));
+}
+
+function select(i) {
+  curIdx = i; cur = cases[i] || null;
+  renderList(); renderDetail();
+}
+
+function renderDetail() {
+  const d = $("#detail");
+  if (!cur) { d.className = "empty"; d.textContent = "没有待审了 🎉"; return; }
+  d.className = "";
+  const img = cur.img_path ? `<img class="chart" src="${esc(cur.img_path)}" alt="chart">` : "<div class='hint'>这条没存图表链接</div>";
+  d.innerHTML = `
+    <div><b>${esc(KIND[cur.pattern]||cur.pattern)}</b> · ${esc(cur.symbol)} · ${esc(cur.period)}
+      <span class="hint">${esc(cur.id)}</span></div>
+    ${img}
+    <div class="pts">
+      左肩 <b>${num(cur.p_ls)}</b> · 头 <b>${num(cur.p_head)}</b> · 右肩 <b>${num(cur.p_rs)}</b>
+      · 颈 <b>${num(cur.p_neck1)}</b>/<b>${num(cur.p_neck2)}</b> · 跨度 <b>${cur.bar_span || "-"}</b> 根
+    </div>
+    <div class="row">
+      <label class="verdict PASS"><input type="radio" name="v" value="PASS">PASS 合格</label>
+      <label class="verdict REJECT"><input type="radio" name="v" value="REJECT">REJECT 不合格</label>
+      <label class="verdict WEAK"><input type="radio" name="v" value="WEAK">WEAK 勉强</label>
+      <label style="margin-left:8px"><input type="checkbox" id="golden"> 黄金集</label>
+    </div>
+    <textarea id="reason" placeholder="写你的思考逻辑（必填，模型靠它学你的思路）……"></textarea>
+    <div class="row">
+      <button id="submit">提交（Ctrl+Enter）</button>
+      <button id="skip">跳过此条</button>
+      <span class="hint">提交后自动跳到下一条</span>
+    </div>`;
+  $("#submit").onclick = submit;
+  $("#skip").onclick = () => { removeCur(); };
+}
+
+function removeCur() {
+  if (curIdx < 0) return;
+  cases.splice(curIdx, 1);
+  $("#count").textContent = `待审 ${cases.length} 条`;
+  if (cases.length === 0) { cur = null; curIdx = -1; renderList(); renderDetail(); return; }
+  select(Math.min(curIdx, cases.length - 1));
+}
+
+async function submit() {
+  if (!cur) return;
+  const v = document.querySelector('input[name="v"]:checked');
+  const reason = $("#reason").value.trim();
+  if (!v) { alert("先选 PASS / REJECT / WEAK"); return; }
+  if (!reason) { alert("理由必填（写你的思考逻辑）"); return; }
+  const golden = $("#golden").checked;
+  const r = await fetch(`/api/pa/case/${encodeURIComponent(cur.id)}/verdict`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ label: v.value, reason, golden }),
+  });
+  if (!r.ok) { alert("提交失败：" + r.status); return; }
+  removeCur();
+}
+
+document.querySelectorAll('input[name="v"]').forEach(()=>{});
+document.addEventListener("keydown", (e) => {
+  if (!cur) return;
+  const tag = (e.target.tagName || "").toLowerCase();
+  const typing = tag === "textarea" || tag === "input";
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submit(); return; }
+  if (typing) return;
+  if (e.key === "1") document.querySelector('input[value="PASS"]').checked = true;
+  else if (e.key === "2") document.querySelector('input[value="REJECT"]').checked = true;
+  else if (e.key === "3") document.querySelector('input[value="WEAK"]').checked = true;
+  else if (e.key.toLowerCase() === "g") { const g = $("#golden"); if (g) g.checked = !g.checked; }
+  else if (e.key.toLowerCase() === "s") removeCur();
+});
+
+$("#reload").onclick = load;
+$("#fPattern").onchange = load;
+$("#fPeriod").onchange = load;
+load();
+</script>
+</body>
+</html>
