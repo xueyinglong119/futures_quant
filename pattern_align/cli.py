@@ -1,0 +1,135 @@
+"""命令行入口：python -m pattern_align <cmd> ...
+
+命令：
+  init                     建库并显示现有判例数、规则版本
+  rules                    打印当前规则手册与版本
+  add     --points/--alert-id --label --reason [--golden]
+  review  --points/--alert-id [--from-file verdict.json]
+  feedback --points/--alert-id --label --reason [--model-first] [--golden]
+  regression
+  list    [--pattern] [--period]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from typing import Any
+
+from pattern_align import agent, llm
+from pattern_align.features import case_from_detail, shape_features
+from pattern_align.store import CaseStore
+
+
+def _case_from_alert(alert_id: str) -> dict[str, Any]:
+    from core.alert_store import list_alerts  # 延迟导入，避免无库场景也依赖
+
+    for a in list_alerts(limit=2000, include_superseded=True):
+        if a.get("id") != alert_id.strip():
+            continue
+        extra = a.get("extra") or {}
+        detail = extra.get("detail") or {}
+        if not detail:
+            raise SystemExit(f"告警 {alert_id} 没有 detail 关键点，无法转判例")
+        period = extra.get("duration") or str(extra.get("duration_sec", ""))
+        return case_from_detail(detail, a.get("symbol", ""), period)
+    raise SystemExit(f"找不到告警 {alert_id}")
+
+
+def _case_from_points(path: str) -> dict[str, Any]:
+    data = json.loads(open(path, encoding="utf-8").read())
+    case = {
+        "symbol": data.get("symbol"), "period": data.get("period"),
+        "pattern": data.get("pattern"),
+        "p_ls": data.get("p_ls"), "p_head": data.get("p_head"), "p_rs": data.get("p_rs"),
+        "p_neck1": data.get("p_neck1"), "p_neck2": data.get("p_neck2"),
+        "bar_span": data.get("bar_span", 0),
+        "pre_trend": data.get("pre_trend", 0.0),
+        "vol_score": data.get("vol_score", 0.0),
+        "img_path": data.get("img_path", ""),
+    }
+    case["feat"] = shape_features(case).tolist()
+    return case
+
+
+def _resolve_case(args) -> dict[str, Any]:
+    if args.points:
+        return _case_from_points(args.points)
+    if args.alert_id:
+        return _case_from_alert(args.alert_id)
+    raise SystemExit("需要 --points <json> 或 --alert-id <id>")
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(prog="pattern_align")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("init")
+    sub.add_parser("rules")
+    sub.add_parser("regression")
+
+    p_list = sub.add_parser("list")
+    p_list.add_argument("--pattern")
+    p_list.add_argument("--period")
+
+    for name in ("add", "review", "feedback"):
+        p = sub.add_parser(name)
+        p.add_argument("--points")
+        p.add_argument("--alert-id", dest="alert_id")
+        if name in ("review",):
+            p.add_argument("--from-file")
+        if name in ("add", "feedback"):
+            p.add_argument("--label", required=True)
+            p.add_argument("--reason", required=True)
+            p.add_argument("--model-first", default="")
+            p.add_argument("--golden", action="store_true")
+
+    args = ap.parse_args(argv)
+    store = CaseStore()
+    try:
+        if args.cmd == "init":
+            print(f"库: {store.path}")
+            print(f"规则版本: {store.rule_version()}  判例数: {store.count()}")
+        elif args.cmd == "rules":
+            print(f"[规则版本 {store.rule_version()}]\n")
+            print(store.read_rules())
+        elif args.cmd == "list":
+            rows = store.query(pattern=args.pattern, period=args.period)
+            for r in rows:
+                print(f"{r['id']} | {r['symbol']} {r['period']} {r['pattern']} "
+                      f"| {r['label']} | {r['my_reason']}")
+            print(f"共 {len(rows)} 条")
+        elif args.cmd == "review":
+            case = _resolve_case(args)
+            verdict_text = None
+            if args.from_file:
+                verdict_text = open(args.from_file, encoding="utf-8").read()
+            r = agent.review(case, store, verdict_text)
+            print(f"召回判例 {len(r['hits'])} 条：")
+            for cos, c in r["hits"]:
+                print(f"  {cos:.3f}  [{c['id']}] {c['label']}  {c.get('my_reason')}")
+            if r["need_input"]:
+                print(f"\n[manual 模式] prompt 已写到: {llm.last_prompt_path()}")
+                print(f"用豆包/任意模型跑完，把 JSON 存到 {llm.last_verdict_path()}，"
+                      f"再 review --from-file {llm.last_verdict_path()}")
+            else:
+                print("\n模型判决:", json.dumps(r["verdict"], ensure_ascii=False))
+        elif args.cmd == "add":
+            case = _resolve_case(args)
+            cid = store.insert_case(case, label=args.label, my_reason=args.reason,
+                                    model_first=args.model_first, golden=args.golden)
+            print(f"已入库: {cid}  label={args.label}"
+                  + ("  [黄金集]" if args.golden else ""))
+        elif args.cmd == "feedback":
+            case = _resolve_case(args)
+            out = agent.feedback(case, store, args.label, args.reason,
+                                 model_first=args.model_first, golden=args.golden)
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        elif args.cmd == "regression":
+            print(json.dumps(agent.regression(store), ensure_ascii=False, indent=2))
+    finally:
+        store.close()
+
+
+if __name__ == "__main__":
+    main()

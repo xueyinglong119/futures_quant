@@ -15,6 +15,7 @@ data/alerts.json
 data/daily_brief.json
 data/kline_dl_tmp/
 data/_trial_*
+data/pattern_align/
 dist/
 *.zip
 .idea/
