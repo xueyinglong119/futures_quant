@@ -35,6 +35,7 @@ from core.kline_store import (
     list_symbols,
     load_watermarks,
 )
+from core.ingest_health import IngestHealthWatcher
 from core.paper_trade import PaperBroker
 from core.realtime_pipeline import (
     TZ,
@@ -79,6 +80,8 @@ class DbHsMonitor:
         self._prov_minute: tuple[int, ...] | None = None
         self._prov_refresh_minute: tuple[int, ...] | None = None
         self._primed = False
+        # 旁路观测 ingest：交易时段 1m 水位停太久就飞书喊人（不依赖挂死进程自己退出）
+        self.ingest_health = IngestHealthWatcher()
 
     def run_forever(self) -> None:
         cfg = self.settings
@@ -143,6 +146,11 @@ class DbHsMonitor:
                     time.sleep(IDLE_SEC)
                     continue
                 try:
+                    try:
+                        self.ingest_health.maybe_check(conn, now)
+                    except Exception:
+                        traceback.print_exc()
+                        print("[monitor] 入库健康检查异常，已跳过", flush=True)
                     alerts = self._tick(conn, api)
                     if alerts:
                         print(f"[monitor] 本轮新告警 {alerts}", flush=True)

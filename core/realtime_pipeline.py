@@ -13,7 +13,10 @@
 from __future__ import annotations
 
 import math
+import os
 import signal
+import threading
+import time
 import traceback
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -91,31 +94,67 @@ class SessionStall(BaseException):
 
 
 class _StallGuard:
-    """SIGALRM 看门狗：每 keep() 重置倒计时，超过 seconds 没 keep 就抛 SessionStall。
+    """双通道看门狗：SIGALRM + 守护线程。
 
     TqSdk 卡死时不会自己返回（`wait_update` 的 deadline 只能约束那一个调用，救不了
-    `get_kline_serial` 等其它阻塞）。这里用 SIGALRM 把「卡死」转成可被外层
-    `run_ingest_pipeline` 捕获的异常，触发 15s 后重建 TqApi 重连，而不是干等一整天。
-    只在主线程用（signal 只能主线程装）；ingest 是单线程入口，满足。
+    `get_kline_serial` 等其它阻塞）。SIGALRM 把「卡死」转成 SessionStall，外层 15s
+    后重建 TqApi。但天勤/底层 C 扩展若长时间不把控制权交回 Python，信号处理器
+    根本跑不起来——2026-12-09 就是这种：arm 了仍僵死数小时。
+
+    所以再挂一个守护线程：超时先对进程发 SIGALRM；若仍无 keep()，再发 SIGTERM，
+    让容器 `restart: unless-stopped` 拉起进程，而不是干等一整天。
     """
 
     def __init__(self, seconds: float) -> None:
         self.seconds = float(seconds)
         self._old = None
+        self._last_keep = time.monotonic()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
 
     def _raise(self, signum, frame):  # noqa: ANN001, ARG002
         raise SessionStall(
             f"[pipeline] 行情/订阅停滞超过 {self.seconds:.0f}s，强制重建会话"
         )
 
+    def _watch(self) -> None:
+        # 比阈值略松一点再杀进程，给 SIGALRM→SessionStall 一条出路
+        escalate_after = self.seconds + 15.0
+        while not self._stop.wait(5.0):
+            idle = time.monotonic() - self._last_keep
+            if idle < self.seconds:
+                continue
+            try:
+                os.kill(os.getpid(), signal.SIGALRM)
+            except OSError:
+                pass
+            if idle >= escalate_after:
+                print(
+                    f"[pipeline] 看门狗升级：停滞 {idle:.0f}s 仍未恢复，发送 SIGTERM",
+                    flush=True,
+                )
+                try:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                except OSError:
+                    pass
+                return
+
     def arm(self) -> None:
+        self._last_keep = time.monotonic()
         self._old = signal.signal(signal.SIGALRM, self._raise)
         signal.setitimer(signal.ITIMER_REAL, self.seconds)
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._watch, name="ingest-stall-guard", daemon=True
+        )
+        self._thread.start()
 
     def keep(self) -> None:
+        self._last_keep = time.monotonic()
         signal.setitimer(signal.ITIMER_REAL, self.seconds)
 
     def disarm(self) -> None:
+        self._stop.set()
         signal.setitimer(signal.ITIMER_REAL, 0)
         if self._old is not None:
             signal.signal(signal.SIGALRM, self._old)

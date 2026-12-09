@@ -165,6 +165,48 @@ def send_alert_feishu(alert: Alert) -> dict[str, Any]:
     return {"sent": 0, "code": code, "msg": body.get("msg")}
 
 
+def send_ops_text(title: str, body: str) -> dict[str, Any]:
+    """运维类纯文本推送（入库僵死、水位超时等），与形态告警共用 webhook。"""
+    global _LAST_SEND_AT
+    url, secret, _public_base, enabled = _cfg()
+    if not enabled:
+        return {"sent": 0, "detail": "disabled"}
+    if not url:
+        return {"sent": 0, "detail": "no_webhook"}
+
+    text = f"{title.strip()}\n{body.strip()}".strip()
+    payload: dict[str, Any] = {
+        "msg_type": "text",
+        "content": {"text": text},
+    }
+    if secret:
+        ts = int(time.time())
+        payload["timestamp"] = str(ts)
+        payload["sign"] = sign(ts, secret)
+
+    body_resp: dict[str, Any] | None = None
+    error = ""
+    with _SEND_LOCK:
+        for attempt in range(1, _MAX_ATTEMPTS + 1):
+            gap = _MIN_GAP_SEC - (time.monotonic() - _LAST_SEND_AT)
+            if gap > 0:
+                time.sleep(gap)
+            _LAST_SEND_AT = time.monotonic()
+            body_resp, error = _post(url, payload)
+            if body_resp is None:
+                break
+            if body_resp.get("code") != _RATE_LIMIT_CODE:
+                break
+            if attempt < _MAX_ATTEMPTS:
+                time.sleep(1.0 * attempt)
+
+    if body_resp is None:
+        return {"sent": 0, "error": error}
+    if body_resp.get("code") == 0:
+        return {"sent": 1}
+    return {"sent": 0, "code": body_resp.get("code"), "msg": body_resp.get("msg")}
+
+
 def _post(url: str, payload: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
     req = urllib.request.Request(
         url,
