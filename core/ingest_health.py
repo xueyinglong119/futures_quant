@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from pymysql.connections import Connection
@@ -46,12 +46,30 @@ def _aware(dt: datetime) -> datetime:
     return dt.astimezone(TZ)
 
 
+def session_start(now: datetime | None = None) -> datetime | None:
+    """当前交易窗口起点。休市返回 None。"""
+    now = now or datetime.now(TZ)
+    if not in_trading_window(now):
+        return None
+    return _aware(now) - timedelta(seconds=window_elapsed_sec(now))
+
+
 def lag_seconds(watermark: datetime | None, now: datetime | None = None) -> float | None:
-    """水位落后秒数；库空则 None。"""
+    """本交易窗口内的落后秒数；库空则 None。
+
+    夜盘 02:30 收完到日盘 09:00 再开，水位停在 02:29 是休市，不是僵死。
+    只从本窗口起点算：水位还在上一时段 → 落后 = 本窗口已开多久；
+    已有本窗口新 K → 落后 = 现在 − 最新水位。
+    """
     if watermark is None:
         return None
     now = now or datetime.now(TZ)
-    return max(0.0, (_aware(now) - _aware(watermark)).total_seconds())
+    now_a = _aware(now)
+    wm = _aware(watermark)
+    start = session_start(now_a)
+    if start is not None and wm < start:
+        return max(0.0, (now_a - start).total_seconds())
+    return max(0.0, (now_a - wm).total_seconds())
 
 
 def window_elapsed_sec(now: datetime | None = None) -> float:
@@ -154,7 +172,7 @@ class IngestHealthWatcher:
             "【入库异常】交易时段 1m K 线长时间未更新",
             (
                 f"判定：服务/ingest 可能僵死或断行情\n"
-                f"落后约 {lag:.0f}s（阈值 {self.stale_sec:.0f}s）\n"
+                f"本时段已约 {lag:.0f}s 没有新的 1m（阈值 {self.stale_sec:.0f}s，休市空档不算）\n"
                 f"最新水位 {wm}\n"
                 f"时间 {now:%Y-%m-%d %H:%M:%S}\n"
                 f"建议：查 reports/ingest.log，必要时 "
