@@ -80,8 +80,10 @@ PRIMARY_LIVE_DURATIONS = (DURATION_1M, DURATION_5M, DURATION_1D)
 EXTRA_LIVE_DURATIONS = tuple(
     d for d in INGEST_DURATIONS if d not in PRIMARY_LIVE_DURATIONS
 )
-# 主订阅每批品种数；附加周期在监控起来后按序列慢慢挂
-SUBSCRIBE_BATCH = 40
+# 主订阅每批品种数（free-api 上一批 40 容易在第二批 get_kline_serial 里卡死）
+SUBSCRIBE_BATCH = 12
+# 第一批主订阅挂完就进监控写库；其余品种排进主循环慢慢订，避免「订不满就不入库」
+PRIMARY_WARMUP_SYMBOLS = 12
 EXTRA_SERIAL_BATCH = 12
 # 订阅/行情循环的停滞阈值：某一步超过这么久没推进就强制重建会话
 # （2026-11-30 事故：连上 WS 却卡在订阅、10+ 分钟 0 入库、不抛错不退出）
@@ -415,13 +417,18 @@ class RealtimePipeline:
                 flush=True,
             )
 
-            # —— 阶段1：只挂主周期订阅（1m/5m/1d），不入库 ——
-            while pending and in_trading_window(datetime.now(TZ)):
-                guard.keep()
+            # —— 阶段1：先挂一小批主周期，够写库就进监控；其余主订阅进主循环 ——
+            # 2026-12-10：订满 70 才入库时，第二批 get_kline_serial 卡死 → 看门狗重建死循环、水位停夜盘。
+            primary_pending: list[tuple[str, int]] = []
+            warmup_target = min(PRIMARY_WARMUP_SYMBOLS, total)
+            while pending and subscribed_n < warmup_target and in_trading_window(
+                datetime.now(TZ)
+            ):
                 batch = pending[:SUBSCRIBE_BATCH]
                 del pending[:SUBSCRIBE_BATCH]
                 for symbol in batch:
                     for dur in PRIMARY_LIVE_DURATIONS:
+                        guard.keep()
                         length = LIVE_TAIL_LENGTH.get(dur, 30)
                         try:
                             serials[(symbol, dur)] = api.get_kline_serial(
@@ -433,15 +440,15 @@ class RealtimePipeline:
                                 f"{DURATION_LABELS.get(dur, dur)}: {exc}",
                                 flush=True,
                             )
+                    try:
+                        api.wait_update(deadline=time_monotonic_deadline(api, 0.2))
+                    except Exception:
+                        pass
                 subscribed_n += len(batch)
-                try:
-                    api.wait_update(deadline=time_monotonic_deadline(api, 0.3))
-                except Exception:
-                    pass
                 ready_n = sum(1 for kl in serials.values() if _is_ready(kl))
                 print(
-                    f"[pipeline] 主订阅 {subscribed_n}/{total} "
-                    f"序列 {len(serials)} 已就绪 {ready_n} "
+                    f"[pipeline] 主订阅预热 {subscribed_n}/{warmup_target} "
+                    f"（全市场 {total}）序列 {len(serials)} 已就绪 {ready_n} "
                     f"本批 {batch[0]}..{batch[-1]}",
                     flush=True,
                 )
@@ -449,14 +456,19 @@ class RealtimePipeline:
             if not in_trading_window(datetime.now(TZ)):
                 return
 
-            # 附加周期排队：监控起来后再挂，避免一上来 560 路序列
+            # 预热外的主周期 + 全部附加周期：监控起来后按小批量挂
+            for symbol in pending:
+                for dur in PRIMARY_LIVE_DURATIONS:
+                    primary_pending.append((symbol, dur))
+            pending.clear()
             for symbol in symbols:
                 for dur in EXTRA_LIVE_DURATIONS:
                     extra_pending.append((symbol, dur))
 
             print(
-                f"[pipeline] 主订阅已挂满 {total}×{len(PRIMARY_LIVE_DURATIONS)}，"
-                f"开始监控；附加周期队列 {len(extra_pending)}",
+                f"[pipeline] 预热主订阅 {subscribed_n} 品种已挂，"
+                f"剩余主序列队列 {len(primary_pending)}，"
+                f"附加周期队列 {len(extra_pending)}；开始监控写库",
                 flush=True,
             )
 
@@ -464,13 +476,22 @@ class RealtimePipeline:
                 guard.keep()
                 api.wait_update(deadline=time_monotonic_deadline(api, 0.25))
 
-                # 监控起来后，每圈挂一小批附加周期（3m/10m/15m/1w）
-                if monitor_started and extra_pending:
-                    chunk = extra_pending[:EXTRA_SERIAL_BATCH]
-                    del extra_pending[:EXTRA_SERIAL_BATCH]
+                # 先补完剩余主周期，再挂附加周期（都按小批量，每笔 keep）
+                if monitor_started and (primary_pending or extra_pending):
+                    if primary_pending:
+                        chunk = primary_pending[:EXTRA_SERIAL_BATCH]
+                        del primary_pending[:EXTRA_SERIAL_BATCH]
+                        label = "主订阅续挂"
+                        remain = len(primary_pending)
+                    else:
+                        chunk = extra_pending[:EXTRA_SERIAL_BATCH]
+                        del extra_pending[:EXTRA_SERIAL_BATCH]
+                        label = "附加订阅"
+                        remain = len(extra_pending)
                     for symbol, dur in chunk:
                         if (symbol, dur) in serials:
                             continue
+                        guard.keep()
                         length = LIVE_TAIL_LENGTH.get(dur, 30)
                         try:
                             serials[(symbol, dur)] = api.get_kline_serial(
@@ -478,12 +499,12 @@ class RealtimePipeline:
                             )
                         except Exception as exc:  # noqa: BLE001
                             print(
-                                f"[pipeline] 附加订阅失败 {symbol} "
+                                f"[pipeline] {label}失败 {symbol} "
                                 f"{DURATION_LABELS.get(dur, dur)}: {exc}",
                                 flush=True,
                             )
                     print(
-                        f"[pipeline] 附加订阅 +{len(chunk)}，剩余 {len(extra_pending)}，"
+                        f"[pipeline] {label} +{len(chunk)}，剩余 {remain}，"
                         f"序列 {len(serials)}",
                         flush=True,
                     )
@@ -528,11 +549,12 @@ class RealtimePipeline:
                         f"入库 {wrote}，告警 {alerts}",
                         flush=True,
                     )
-                    if primary_armed >= primary_total:
+                    # 预热批次就绪即进入实时写库；其余主序列/附加周期在后台续挂
+                    if primary_armed > 0:
                         initial_catchup_done = True
                         monitor_started = True
                         print(
-                            "[pipeline] 主序列全部就绪，进入实时监控并开始挂附加周期",
+                            "[pipeline] 预热主序列已就绪，进入实时监控并续挂剩余订阅",
                             flush=True,
                         )
                     newly = []
