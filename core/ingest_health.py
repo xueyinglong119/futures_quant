@@ -54,6 +54,24 @@ def session_start(now: datetime | None = None) -> datetime | None:
     return _aware(now) - timedelta(seconds=window_elapsed_sec(now))
 
 
+def session_closed_tail(watermark: datetime | None, now: datetime | None = None) -> bool:
+    """收盘留白里，水位已经停在最后一根，不当僵死。
+
+    夜盘最长收到 02:30，1m 水位常见 02:29；交易窗留到 02:40 等那根写完。
+    02:29 再过 10 分钟仍在窗口内，会误报「614s 没更新」。
+    水位明显早于 02:29（例如停在 01:00）仍算僵死。
+    """
+    if watermark is None:
+        return False
+    now = _aware(now or datetime.now(TZ))
+    hm = now.hour * 60 + now.minute
+    if not (2 * 60 + 30 <= hm <= 2 * 60 + 40):
+        return False
+    wm = _aware(watermark)
+    last = now.replace(hour=2, minute=29, second=0, microsecond=0)
+    return wm >= last
+
+
 def lag_seconds(watermark: datetime | None, now: datetime | None = None) -> float | None:
     """本交易窗口内的落后秒数；库空则 None。
 
@@ -134,6 +152,9 @@ class IngestHealthWatcher:
             return {"skipped": True, "reason": "bootstrap_grace"}
 
         wm = max_1m_datetime_end(conn)
+        if session_closed_tail(wm, now):
+            self._was_stale = False
+            return {"skipped": True, "reason": "session_closed", "watermark": wm}
         lag = lag_seconds(wm, now)
         if lag is None:
             # 库完全空：开盘 grace 过后仍无 1m，同样告警
