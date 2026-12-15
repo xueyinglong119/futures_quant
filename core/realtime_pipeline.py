@@ -362,6 +362,15 @@ class RealtimePipeline:
         self.engine = HsMonitorEngine() if enable_monitor else None
         self.broker: PaperBroker | None = None
         self._states: dict[tuple[str, int], _SeriesState] = {}
+        # 会话合成很重：09:30 等触发点若跟在每笔 1m 入库后面同步跑，
+        # 主循环会堵十几分钟、水位停住误报僵死。先写完 1m 再排队慢慢合成。
+        self._stall_guard: _StallGuard | None = None
+        self._defer_session_refresh = False
+        self._pending_session_refresh: list[tuple[str, list[dict]]] = []
+
+    def _keep_alive(self) -> None:
+        if self._stall_guard is not None:
+            self._stall_guard.keep()
 
     def run_session(self) -> None:
         """连上行情，订阅商品主力多周期，直到离开交易时段。"""
@@ -412,6 +421,9 @@ class RealtimePipeline:
             # 没有 keep() 就抛 SessionStall，由外层 15s 后重建 TqApi 重连。
             guard = _StallGuard(STALL_SECONDS)
             guard.arm()
+            self._stall_guard = guard
+            self._defer_session_refresh = True
+            self._pending_session_refresh = []
             print(
                 f"[pipeline] 订阅/行情看门狗已启用，停滞阈值={STALL_SECONDS:.0f}s",
                 flush=True,
@@ -589,7 +601,9 @@ class RealtimePipeline:
 
                 wrote = 0
                 alerts = 0
-                for key in list(armed):
+                for i, key in enumerate(list(armed)):
+                    if i % 8 == 0:
+                        self._keep_alive()
                     kl = serials.get(key)
                     if kl is None or not api.is_changing(kl):
                         continue
@@ -608,14 +622,22 @@ class RealtimePipeline:
                         flush=True,
                     )
 
+                # 把排队的会话合成挪到 1m 写完之后，并穿插 wait_update/再写 1m
+                if self._pending_session_refresh:
+                    self._drain_session_refresh(conn, api, serials, armed)
+
                 # 分批会话 K 启动补齐（每圈少量）
                 if bootstrap_queue:
                     chunk = bootstrap_queue[:4]
                     del bootstrap_queue[:4]
                     for symbol in chunk:
+                        self._keep_alive()
                         self._bootstrap_one_symbol(conn, symbol)
                         bootstrapped.add(symbol)
         finally:
+            self._stall_guard = None
+            self._defer_session_refresh = False
+            self._pending_session_refresh = []
             if guard is not None:
                 guard.disarm()
             conn.close()
@@ -722,7 +744,10 @@ class RealtimePipeline:
         if any(not r.get("correction") for r in fresh) and duration_sec == DURATION_1D:
             _refresh_htf_from_daily(conn, symbol)
         if session_refresh and duration_sec == DURATION_1M:
-            self._maybe_refresh_session_from_1m(conn, symbol, fresh)
+            if self._defer_session_refresh:
+                self._pending_session_refresh.append((symbol, list(fresh)))
+            else:
+                self._maybe_refresh_session_from_1m(conn, symbol, fresh)
         label = DURATION_LABELS.get(duration_sec, str(duration_sec))
         if alerts:
             print(
@@ -731,9 +756,46 @@ class RealtimePipeline:
             )
         return len(fresh), alerts
 
+    def _drain_session_refresh(
+        self,
+        conn,
+        api: TqApi,
+        serials: dict[tuple[str, int], pd.DataFrame],
+        armed: set[tuple[str, int]],
+    ) -> None:
+        """消化排队的会话合成；每几个品种喘一口气，继续写 1m，避免水位停住。"""
+        pending = self._pending_session_refresh
+        self._pending_session_refresh = []
+        if not pending:
+            return
+        print(f"[pipeline] 开始消化会话合成队列 {len(pending)}", flush=True)
+        for i, (symbol, fresh) in enumerate(pending):
+            self._keep_alive()
+            self._maybe_refresh_session_from_1m(conn, symbol, fresh)
+            if (i + 1) % 4 != 0:
+                continue
+            try:
+                api.wait_update(deadline=time_monotonic_deadline(api, 0.2))
+            except Exception:
+                pass
+            for key in list(armed):
+                if key[1] != DURATION_1M:
+                    continue
+                kl = serials.get(key)
+                if kl is None or not api.is_changing(kl):
+                    continue
+                self._ingest(
+                    conn,
+                    key[0],
+                    key[1],
+                    kl,
+                    session_refresh=False,
+                )
+
     def _bootstrap_one_symbol(self, conn, symbol: str) -> None:
         """某品种 1m 就绪后，用库内 1m 重算最近会话 30m/1h/2h/3h/4h。"""
         try:
+            self._keep_alive()
             stats = refresh_symbol_session_recent(
                 conn, symbol, around=datetime.now(TZ).replace(tzinfo=None)
             )
